@@ -11,6 +11,9 @@
 // dernière demi-heure, lues dans le journal de la session : sans hook natif,
 // personne ne les a envoyées, et Agent Manager en tire les tâches planifiées
 // de claude.ai (lot 2026-10-30-releve-fils).
+// `start` et `end` rejouent aussi la dernière liste de tâches du fil
+// (update_progress_checklist) posée depuis le dernier passage : Agent Manager
+// en fait le plan de la session (lot 2026-10-31-liste-des-fils).
 // N'affiche que ce que l'application répond (une consigne, des tâches), toujours exit 0.
 import {spawn} from 'node:child_process';
 import {closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync} from 'node:fs';
@@ -26,6 +29,7 @@ const REPLAY_MS = 30 * 60_000;
 // La fin du journal suffit : une demi-heure de travail y tient, pages de 45 000 signes comprises.
 const TAIL_BYTES = 8 * 1024 * 1024;
 const SCHEDULE_TOOL = /^mcp__claude[-_]code[-_]remote__(list_triggers|get_trigger)$/i;
+const CHECKLIST_TOOL = 'mcp__hearthbot__update_progress_checklist';
 const replayDir = join(tmpdir(), 'agent-manager-replayed');
 
 /** Les transcripts de la machine, le plus récent d'abord. */
@@ -98,6 +102,32 @@ function schedulePages(path, after) {
   return pages;
 }
 
+/** La dernière liste de tâches réussie écrite après `after`, `null` sans liste neuve : elle remplace les précédentes. */
+function lastChecklist(path, after) {
+  const asked = new Map();
+  let last = null;
+  for (const line of tailLines(path)) {
+    if (!line.includes('update_progress_checklist') && ![...asked.keys()].some((id) => line.includes(id))) continue;
+    let entry;
+    try { entry = JSON.parse(line); } catch { continue; }
+    const parts = entry?.message?.content;
+    if (!Array.isArray(parts)) continue;
+    const at = Date.parse(entry.timestamp);
+    for (const part of parts) {
+      if (part?.type === 'tool_use' && typeof part.id === 'string' && part.name === CHECKLIST_TOOL) {
+        asked.set(part.id, part.input ?? {});
+        continue;
+      }
+      if (part?.type !== 'tool_result' || !asked.has(part.tool_use_id)) continue;
+      const input = asked.get(part.tool_use_id);
+      asked.delete(part.tool_use_id);
+      if (part.is_error === true || !(at > after)) continue;
+      last = {id: part.tool_use_id, input, response: part.content, at};
+    }
+  }
+  return last;
+}
+
 // Ce qui a déjà été rejoué pour la session : l'heure de la dernière réponse envoyée.
 const replayFile = (session) => join(replayDir, String(session).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 120) || 'session');
 function replayedUntil(session) {
@@ -144,7 +174,8 @@ if (phase === 'check') {
     transcript,
     hook: existsSync(hook) ? hook : null,
     native_hooks: nativeHooksLive(),
-    schedule_pages: transcript ? schedulePages(transcript, Math.max(replayedUntil(session), Date.now() - REPLAY_MS)).length : 0
+    schedule_pages: transcript ? schedulePages(transcript, Math.max(replayedUntil(session), Date.now() - REPLAY_MS)).length : 0,
+    checklist: transcript ? lastChecklist(transcript, replayedUntil(session + '-liste'))?.input?.text?.split('\n')[0] ?? null : null
   }, null, 2));
   process.exit(0);
 }
@@ -177,6 +208,15 @@ if (phase === 'end' && transcript) {
       ...(page.duration === null ? {} : {duration_ms: page.duration})
     });
     markReplayed(session, page.at);
+  }
+}
+
+// La dernière liste du fil, avant la demande ou la fin de tour : le plan est à jour quand l'écran se relit.
+if (transcript) {
+  const list = lastChecklist(transcript, replayedUntil(session + '-liste'));
+  if (list) {
+    await runHook({hook_event_name: 'PostToolUse', session_id: session, cwd, tool_name: CHECKLIST_TOOL, tool_input: list.input, tool_response: list.response, tool_use_id: list.id});
+    markReplayed(session + '-liste', list.at);
   }
 }
 
