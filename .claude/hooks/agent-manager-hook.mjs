@@ -6,7 +6,7 @@ import {homedir, hostname, tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
-const VERSION = '6148c8021052';
+const VERSION = '2b391c9f416d';
 const url = process.env.AGENT_MANAGER_URL;
 const token = process.env.AGENT_MANAGER_TOKEN;
 // Sans adresse ni jeton, rien ne part ; seule la barre d'état continue d'afficher ce qu'elle afficherait.
@@ -480,20 +480,24 @@ async function selfUpdate(latest) {
   } catch {}
 }
 
-// Le délai que Claude Code laisse à ce hook avant un outil, en secondes, lu dans les réglages qui le déclarent (60 par défaut).
+// Le délai que Claude Code laisse à CE hook avant un outil, en secondes : celui des réglages qui le lancent (la copie de
+// ~/.claude, ou celle du dépôt par agent-manager-cloud.mjs), jamais l'autre. Lire les deux prenait 330 s dans le dépôt quand
+// Claude Code coupait la copie de ~/.claude à 10 s : la question s'affichait dans le fil et la réponse du cockpit n'arrivait
+// à personne (constaté le 2026-10-31).
 function preToolBudget() {
+  const home = installedHere();
+  const file = home ? join(homedir(), '.claude', 'settings.json') : join(process.env.CLAUDE_PROJECT_DIR || '.', '.claude', 'settings.json');
   let budget = 0;
-  const files = [join(homedir(), '.claude', 'settings.json')];
-  if (process.env.CLAUDE_PROJECT_DIR) files.push(join(process.env.CLAUDE_PROJECT_DIR, '.claude', 'settings.json'));
-  for (const file of files) {
-    try {
-      for (const entry of JSON.parse(readFileSync(file, 'utf8'))?.hooks?.PreToolUse ?? []) {
-        for (const hook of entry?.hooks ?? []) {
-          if (String(hook?.command ?? '').includes('agent-manager')) budget = Math.max(budget, Number(hook.timeout) || 60);
-        }
+  try {
+    for (const entry of JSON.parse(readFileSync(file, 'utf8'))?.hooks?.PreToolUse ?? []) {
+      for (const hook of entry?.hooks ?? []) {
+        const command = String(hook?.command ?? '');
+        if (!command.includes(home ? 'agent-manager-hook.mjs' : 'agent-manager')) continue;
+        const timeout = Number(hook.timeout) || 60;
+        budget = budget ? Math.min(budget, timeout) : timeout;
       }
-    } catch {}
-  }
+    }
+  } catch {}
   return budget || 60;
 }
 
@@ -700,11 +704,17 @@ try {
         // ici la réponse du cockpit ou de l'e-mail, sans dépasser le délai de ce hook ; sans réponse, la carte s'affiche
         // dans le fil (lot 2026-10-31-repondre-au-fil).
         const project = process.env.CLAUDE_CODE_PROJECTS_SESSION === '1';
-        if (project) event.origin = 'project';
+        // Le temps que ce hook peut attendre : l'application n'ouvre la validation que s'il couvre toute sa durée.
+        const budget = project ? Math.max(preToolBudget() - 8, 0) : 0;
+        if (project) {
+          event.origin = 'project';
+          event.agent_manager_wait = budget;
+        }
         const reply = await call('/api/ingest', event, project ? 4000 : 2000);
         const approval = reply?.control?.approval;
         if (project && approval) {
-          const deadline = Date.now() + Math.min(Number(reply.control.wait) || 0, preToolBudget() - 8) * 1000;
+          // Quelques secondes après l'échéance : une réponse donnée à la dernière seconde est encore relevée.
+          const deadline = Date.now() + Math.min((Number(reply.control.wait) || 0) + 6, budget) * 1000;
           while (Date.now() < deadline) {
             await new Promise((resolve) => setTimeout(resolve, 2000));
             const state = await call('/api/control/approvals/' + encodeURIComponent(approval), undefined, 3000);
