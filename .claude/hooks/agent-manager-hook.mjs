@@ -6,7 +6,7 @@ import {homedir, hostname, tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
-const VERSION = '2b391c9f416d';
+const VERSION = '8a0862718f65';
 const url = process.env.AGENT_MANAGER_URL;
 const token = process.env.AGENT_MANAGER_TOKEN;
 // Sans adresse ni jeton, rien ne part ; seule la barre d'état continue d'afficher ce qu'elle afficherait.
@@ -173,8 +173,12 @@ async function call(path, body, ms) {
   return null;
 }
 
+function policyFile(session) {
+  return join(policyDir, String(session).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 120) || 'session');
+}
+
 async function policyFor(session) {
-  const file = join(policyDir, String(session).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 120) || 'session');
+  const file = policyFile(session);
   let cached = null;
   try { cached = JSON.parse(readFileSync(file, 'utf8')); } catch {}
   if (cached && Date.now() - cached.at < POLICY_FRESH_MS) return cached.policy;
@@ -866,7 +870,12 @@ try {
     } catch {}
   }
 
-  if ((hook === 'SessionStart' || hook === 'UserPromptSubmit') && control?.context) {
+  if (hook === 'UserPromptSubmit' && control?.block) {
+    // Le budget du jour retient ce tour (lot 2026-11-01-compteur-budget) : la demande ne part pas, et la
+    // politique en cache est oubliée pour que l'arrêt du projet s'applique dès le prochain outil.
+    try { unlinkSync(policyFile(event.session_id)); } catch {}
+    answer({decision: 'block', reason: control.block});
+  } else if ((hook === 'SessionStart' || hook === 'UserPromptSubmit') && control?.context) {
     answer({hookSpecificOutput: {hookEventName: hook, additionalContext: control.context}});
   } else if ((hook === 'PostToolUse' || hook === 'PostToolUseFailure') && control?.context) {
     // Une consigne pour cet agent, remise pendant qu'il travaille.
